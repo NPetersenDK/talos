@@ -8,6 +8,8 @@
     FunctionsToExport = @(
         'Get-TalosEnvironment',
         'Connect-TalosVCenter',
+        'Connect-TalosEsxi',
+        'Get-TalosNodeHypervisor',
         'Invoke-ProxmoxSsh',
         'Copy-ProxmoxFile',
         'New-TalosNodeConfig',

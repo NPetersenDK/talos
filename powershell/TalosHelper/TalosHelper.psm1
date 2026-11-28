@@ -177,22 +177,31 @@ function New-TalosNodeConfigFromEnvironment {
     }
     if (-not (Test-Path $machineDir)) { New-Item -ItemType Directory -Path $machineDir | Out-Null }
 
+    # Cluster-wide network, with optional per-node overrides (a node on another subnet/site, e.g.
+    # the etcd witness): node.gateway, node.subnetPrefix, node.nameservers. node.vip: false = do not
+    # take part in the shared L2 VIP (only possible on the VIP's subnet). node.bgp: false = no
+    # bgp-policy label (the node does not peer with the cluster's BGP router).
     $net = $Config.cluster.network
     $out = Join-Path $machineDir "$($Node.hostname).yaml"
     $params = @{
         BaseConfigPath = $base
         Hostname       = $Node.hostname
         IP             = $Node.ip
-        SubnetPrefix   = $net.subnetPrefix
-        Gateway        = $net.gateway
-        Nameservers    = @($net.nameservers)
+        SubnetPrefix   = ($Node.subnetPrefix ?? $net.subnetPrefix)
+        Gateway        = ($Node.gateway ?? $net.gateway)
+        Nameservers    = @($Node.nameservers ?? $net.nameservers)
         Mtu            = [int]($net.mtu ?? 0)
         InstallImage   = (Get-TalosInstallerImage -Config $Config -Node $Node)
         Mac            = $Node.mac
         OutputPath     = $out
     }
+    if ($Node.ContainsKey('bgp') -and $Node.bgp -eq $false) {
+        $params.NoBgpLabel = $true
+    }
     if ($Role -eq 'controlplane') {
-        $params.VIP = $Config.talos.vip
+        if (-not ($Node.ContainsKey('vip') -and $Node.vip -eq $false)) {
+            $params.VIP = $Config.talos.vip
+        }
     }
     else {
         if ($Config.cluster.worker.storage) { $params.StorageConfig = $Config.cluster.worker.storage }
@@ -211,9 +220,43 @@ function Get-TalosInstallerImage {
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)]$Node
     )
-    $isProxmox = $Config.proxmox -and $Config.proxmox.locations -and ($Config.proxmox.locations.Keys -contains $Node.location)
-    if ($isProxmox) { return $Config.schematic.nocloudInstallerImage }
-    return $Config.schematic.vmwareInstallerImage
+    if ((Get-TalosNodeHypervisor -Config $Config -Node $Node) -eq 'proxmox') { return $Config.schematic.nocloudInstallerImage }
+    return $Config.schematic.vmwareInstallerImage   # vSphere and standalone ESXi use the same image
+}
+
+# Where a node's VM lives, from its location key: 'proxmox' (proxmox.locations), 'esxi'
+# (esxi.locations, a standalone ESXi host without vCenter) or 'vmware' (vmware.locations, vCenter).
+function Get-TalosNodeHypervisor {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)]$Node
+    )
+    if ($Config.proxmox -and $Config.proxmox.locations -and ($Config.proxmox.locations.Keys -contains $Node.location)) { return 'proxmox' }
+    if ($Config.esxi -and $Config.esxi.locations -and ($Config.esxi.locations.Keys -contains $Node.location)) { return 'esxi' }
+    return 'vmware'
+}
+
+# Direct connection to a standalone ESXi host (no vCenter). One credential prompt per host and
+# run; PowerCLI keeps the connection in $global:DefaultVIServers.
+function Connect-TalosEsxi {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Server,
+        [string]$User = 'root'
+    )
+
+    Set-PowerCLIConfiguration -InvalidCertificateAction Ignore -Scope Session -Confirm:$false | Out-Null
+
+    $existing = @($global:DefaultVIServers) | Where-Object { $_ -and $_.Name -eq $Server -and $_.IsConnected } | Select-Object -First 1
+    if ($existing) { return $existing }
+
+    if (-not $script:EsxiCredentials) { $script:EsxiCredentials = @{} }
+    if (-not $script:EsxiCredentials.ContainsKey($Server)) {
+        $script:EsxiCredentials[$Server] = Get-Credential -UserName $User -Message "ESXi login for $Server"
+    }
+    Write-Host "Connecting to ESXi: $Server"
+    return Connect-VIServer -Server $Server -Credential $script:EsxiCredentials[$Server]
 }
 
 # Sessions and credential are cached for the lifetime of the module (one
@@ -352,6 +395,8 @@ function New-TalosNodeConfig {
         # Only set >1500 when the hypervisor NIC and physical network support it.
         [int]$Mtu = 0,
         [string]$VIP = $null,
+        # Omit the bgp-policy=default node label (node must not peer with the BGP router).
+        [switch]$NoBgpLabel,
         [string]$OutputPath = $null,
         # Overrides machine.install.image (installer used for upgrades/reinstalls).
         # Needed when the base config carries a different installer than this node
@@ -403,9 +448,9 @@ function New-TalosNodeConfig {
             interfaces  = @($iface)
             nameservers = $Nameservers
         }
-        nodeLabels = @{
-            "bgp-policy" = "default"
-        }
+    }
+    if (-not $NoBgpLabel) {
+        $machine['nodeLabels'] = @{ "bgp-policy" = "default" }
     }
 
     # ── Storage: additional disks ───────────────────────────────────────────
@@ -519,4 +564,5 @@ Export-ModuleMember -Function Get-TalosEnvironment, Connect-TalosVCenter,
     Invoke-ProxmoxSsh, Copy-ProxmoxFile,
     Write-TalosBanner, Write-TalosStep, Write-TalosSuccess, Write-TalosWarn,
     Write-TalosInfo, Write-TalosSummary, New-TalosNodeConfig, Get-TalosInstallerImage,
-    Set-TalosNodeMac, Get-TalosNodeMacLive, New-TalosNodeConfigFromEnvironment
+    Set-TalosNodeMac, Get-TalosNodeMacLive, New-TalosNodeConfigFromEnvironment,
+    Get-TalosNodeHypervisor, Connect-TalosEsxi

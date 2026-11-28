@@ -55,14 +55,15 @@ $node    = $cpNodes + $wNodes | Where-Object { $_.hostname -eq $Hostname } | Sel
 if (-not $node) { Write-Error "Node '$Hostname' not found in environment.yaml"; exit 1 }
 
 $isCp      = [bool]($cpNodes | Where-Object { $_.hostname -eq $Hostname })
-$isProxmox = $config.proxmox -and ($config.proxmox.locations.Keys -contains $node.location)
+$hypervisor = Get-TalosNodeHypervisor -Config $config -Node $node
+$isProxmox = $hypervisor -eq 'proxmox'
 $otherCps  = @($cpNodes | Where-Object { $_.hostname -ne $Hostname })
 if ($otherCps.Count -eq 0) { Write-Error "Cannot remove the only control plane"; exit 1 }
 $viaIp = $otherCps[0].ip   # talosctl endpoint that is NOT the node being removed
 
 Write-TalosInfo "Node:       $Hostname ($($node.ip))"
 Write-TalosInfo "Role:       $(if ($isCp) { 'control plane' } else { 'worker' })"
-Write-TalosInfo "Hypervisor: $(if ($isProxmox) { 'Proxmox' } else { 'VMware' }) (location $($node.location))"
+Write-TalosInfo "Hypervisor: $(switch ($hypervisor) { 'proxmox' { 'Proxmox' } 'esxi' { 'ESXi (standalone)' } default { 'VMware (vCenter)' } }) (location $($node.location))"
 
 # ─── Step 1: Safety checks ───────────────────────────────────────────────────
 Write-TalosStep 1 "Safety checks"
@@ -113,16 +114,47 @@ if (-not $isCp -and $inK8s) {
         Remove-Item $patchFile -Force -ErrorAction SilentlyContinue
         if ($LASTEXITCODE -ne 0) { Write-Error "Could not request Longhorn eviction for $Hostname"; exit 1 }
 
+        # Safe = every volume stays fully replicated WITHOUT this node, not "zero replicas
+        # on this node": a volume needs min(desired replicas, schedulable other nodes)
+        # healthy replicas elsewhere. A volume created with 3 replicas on a 3-worker
+        # cluster can never lose its replica here (no 4th node to move it to), so counting
+        # replicas on the node would wait for ever; it only has to be fully replicated on
+        # the nodes that remain. Stale replicas left on this node are removed with it.
         $deadline = (Get-Date).AddMinutes(90)
         while ($true) {
-            $json = (Invoke-Kube -n longhorn-system get replicas.longhorn.io -o json) -join "`n"
-            $left = @(($json | ConvertFrom-Json).items | Where-Object { $_.spec.nodeID -eq $Hostname }).Count
-            if ($left -eq 0) { break }
-            if ((Get-Date) -gt $deadline) { Write-Error "Timed out waiting for Longhorn to move $left replica(s) off $Hostname"; exit 1 }
-            Write-TalosInfo "$left replica(s) still on $Hostname..."
+            $nodesJson = (Invoke-Kube -n longhorn-system get nodes.longhorn.io -o json) -join "`n"
+            $volsJson  = (Invoke-Kube -n longhorn-system get volumes.longhorn.io -o json) -join "`n"
+            $repsJson  = (Invoke-Kube -n longhorn-system get replicas.longhorn.io -o json) -join "`n"
+            $otherNodes = @(($nodesJson | ConvertFrom-Json).items |
+                Where-Object { $_.metadata.name -ne $Hostname -and $_.spec.allowScheduling -eq $true }).Count
+            $volumes  = @(($volsJson | ConvertFrom-Json).items)
+            $replicas = @(($repsJson | ConvertFrom-Json).items)
+            $onNode   = @($replicas | Where-Object { $_.spec.nodeID -eq $Hostname }).Count
+
+            $unsafe = @()
+            foreach ($v in $volumes) {
+                $want = [Math]::Min([int]$v.spec.numberOfReplicas, $otherNodes)
+                # healthyAt set + not failed = a replica that holds the full data (also when
+                # the volume is detached and the replica is merely "stopped").
+                $have = @($replicas | Where-Object {
+                    $_.spec.volumeName -eq $v.metadata.name -and $_.spec.nodeID -ne $Hostname -and
+                    $_.spec.healthyAt -and -not $_.spec.failedAt }).Count
+                if ($have -lt $want) { $unsafe += "$($v.metadata.name) ($have/$want healthy elsewhere, $($v.status.robustness))" }
+            }
+
+            if ($unsafe.Count -eq 0) { break }
+            if ((Get-Date) -gt $deadline) {
+                Write-Error "Timed out: $($unsafe.Count) volume(s) are not fully replicated without ${Hostname}: $(($unsafe | Select-Object -First 5) -join '; ')"
+                exit 1
+            }
+            Write-TalosInfo "$($unsafe.Count) of $($volumes.Count) volume(s) not yet safe without $Hostname ($onNode replica(s) still on it), e.g. $(($unsafe | Select-Object -First 3) -join '; ')"
             Start-Sleep -Seconds 30
         }
-        Write-TalosSuccess "No Longhorn replicas left on $Hostname"
+        Write-TalosSuccess "All $($volumes.Count) Longhorn volume(s) are fully replicated without $Hostname ($onNode replica(s) remain on it and go with the node)"
+        $overReplicated = @($volumes | Where-Object { [int]$_.spec.numberOfReplicas -gt $otherNodes })
+        if ($overReplicated.Count -gt 0) {
+            Write-TalosWarn "$($overReplicated.Count) volume(s) want more replicas than the $otherNodes remaining node(s) can hold and will stay Degraded until numberOfReplicas is lowered: $(($overReplicated | ForEach-Object { $_.metadata.name }) -join ', ')"
+        }
     }
 }
 
@@ -181,6 +213,19 @@ elseif ($isProxmox) {
         Invoke-ProxmoxSsh -SshHost $pveHost -User $sshUser -Command "qm destroy $($vm.vmid) --purge --destroy-unreferenced-disks 1" | Out-Null
         Invoke-ProxmoxSsh -SshHost $pveHost -User $sshUser -Command "rm -f '$snippetsPath/talos-$Hostname.yaml'" | Out-Null
         Write-TalosSuccess "Proxmox VM $($vm.vmid) ($Hostname) destroyed"
+    }
+}
+elseif ($hypervisor -eq 'esxi') {
+    $esxi = $config.esxi.locations.($node.location)
+    Connect-TalosEsxi -Server $esxi.server -User ($config.esxi.user ?? 'root') | Out-Null
+    $vm = Get-VM -Server $esxi.server -Name $Hostname -ErrorAction SilentlyContinue
+    if (-not $vm) {
+        Write-TalosWarn "No VM named $Hostname found on $($esxi.server)"
+    }
+    else {
+        if ($vm.PowerState -eq 'PoweredOn') { Stop-VM -VM $vm -Confirm:$false | Out-Null }
+        Remove-VM -VM $vm -DeletePermanently -Confirm:$false
+        Write-TalosSuccess "ESXi VM $Hostname deleted from $($esxi.server)"
     }
 }
 else {

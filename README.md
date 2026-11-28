@@ -286,6 +286,16 @@ without one gets no config. You do not type it:
 Proxmox nodes install from `nocloud-installer` (keeps `talos.platform=nocloud`), VMware nodes
 from `vmware-installer`.
 
+**Standalone ESXi (no vCenter) and nodes on another site/subnet.** A `location` under `esxi.locations`
+(`server`, `datastore`, `portgroup`; `esxi.user`, default `root`) is deployed with
+`ESXi\Deploy-TalosNode.ps1 -EnvironmentFile ... -Nodes <hostname>`: it generates the config, imports the
+OVA directly on the host, pins `mac:` on the NIC (required here, in ESXi's manual range
+`00:50:56:00:00:00-00:50:56:3f:ff:ff`), injects the config and powers on. A control plane node joins etcd
+by itself; no bootstrap. `Remove-TalosNode.ps1` also deletes ESXi VMs. Per-node overrides in
+`environment.yaml` for a node that is not on the cluster's subnet or is a witness:
+`gateway`, `subnetPrefix`, `nameservers`, `vip: false` (not part of the shared L2 VIP), `bgp: false` (no
+`bgp-policy` label), and `cpu` / `memoryGB` / `diskGB`.
+
 ```powershell
 # 0. Existing nodes, before upgrading: dry run, then apply (-Address if the node is on another IP)
 .\powershell\Apply-TalosConfig.ps1 -EnvironmentFile "...\environment.yaml"
