@@ -24,6 +24,9 @@ param(
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot "TalosHelper") -Force
 
+# "pwsh script.ps1 -Nodes a,b" from another shell passes ONE string "a,b": split it.
+$Nodes = @($Nodes | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
 if (-not (Test-Path $EnvironmentFile -PathType Leaf)) {
     Write-Error "Environment file not found: $EnvironmentFile`nPoint -EnvironmentFile directly at your environment yaml file"
     exit 1
@@ -102,10 +105,12 @@ foreach ($t in $ordered) {
     Invoke-Talos -e $via -n $node.ip upgrade --image $image
     if ($LASTEXITCODE -ne 0) { throw "talosctl upgrade failed on $($node.hostname) - node is still cordoned, investigate before continuing" }
 
-    # Keep machine config in sync so later reinstalls/upgrades use the same image
+    # Keep machine config in sync so later reinstalls/upgrades use the same image.
+    # Strategic merge patch (YAML), not JSON6902: talosctl rejects JSON6902 on multi-document machine configs.
     $patchFile = [System.IO.Path]::GetTempFileName()
-    (@(@{ op = 'replace'; path = '/machine/install/image'; value = $image }) | ConvertTo-Json -AsArray -Compress) | Set-Content -Path $patchFile -Encoding UTF8
+    "machine:`n  install:`n    image: $image`n" | Set-Content -Path $patchFile -Encoding UTF8
     Invoke-Talos -e $via -n $node.ip patch machineconfig --mode=no-reboot --patch "@$patchFile" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-TalosWarn "Could not write install.image into the machine config of $($node.hostname) (the upgrade itself succeeded)" }
     Remove-Item $patchFile -Force -ErrorAction SilentlyContinue
 
     Invoke-Kube wait --for=condition=Ready "node/$($node.hostname)" --timeout=10m

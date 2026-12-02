@@ -313,6 +313,11 @@ by itself; no bootstrap. `Remove-TalosNode.ps1` also deletes ESXi VMs. Per-node 
 
 # 4. Rolling upgrade to the schematic version in environment.yaml
 .\powershell\Upgrade-TalosNodes.ps1 -EnvironmentFile "...\environment.yaml" -Nodes talos-cp-1
+
+# 5. vCPU/RAM changed in environment.yaml (cpu / memoryGB, per group or per node)? Resize the Proxmox VMs,
+#    one at a time: drain, shut down, qm set, start, Ready, uncordon, etcd/Longhorn healthy. Shows the plan
+#    (current -> wanted) and asks first; nodes that already match are skipped.
+.\powershell\Proxmox\Resize-TalosNodes.ps1 -EnvironmentFile "...\environment.yaml" -Nodes talos-worker-05,talos-worker-06
 ```
 
 Copy `exampleconfigs/environment.proxmox.example.yaml` to your configs folder as
